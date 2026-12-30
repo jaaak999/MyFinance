@@ -27,7 +27,7 @@ jobs:
 
       - name: Prepare archive
         run: |
-          mkdir MyFinance_Windows
+         
           copy dist\MyFinance.exe MyFinance_Windows\
           copy README.txt MyFinance_Windows\
 
