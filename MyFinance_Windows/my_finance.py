@@ -1,418 +1,202 @@
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
-import sqlite3, csv, shutil, os, sys
+import sys, os, sqlite3, shutil, csv
 from pathlib import Path
-from datetime import date, datetime, timedelta
-from collections import defaultdict
+from datetime import date, datetime
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import *
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
 
-APP_NAME = "My Finance"
-# The database is kept separately from the EXE. Replacing the EXE during an update
-# will not overwrite the user's transactions.
-if getattr(sys, "frozen", False):
-    APP_DIR = Path(sys.executable).resolve().parent
-else:
-    APP_DIR = Path(__file__).resolve().parent
-DATA_DIR = APP_DIR / "MyFinance_Data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-DB_PATH = DATA_DIR / "my_finance.db"
-# One-time migration from the earlier build, which stored its database in
-# %APPDATA%\\MyFinance. The old file is copied, never moved or deleted.
-LEGACY_BASE = Path(os.getenv("APPDATA", str(Path.home()))) / "MyFinance"
-LEGACY_DB = LEGACY_BASE / "my_finance.db"
-if not DB_PATH.exists() and LEGACY_DB.exists():
-    shutil.copy2(LEGACY_DB, DB_PATH)
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+DATA_DIR = APP_DIR / 'MyFinance_Data'; DATA_DIR.mkdir(exist_ok=True)
+DB_PATH = DATA_DIR / 'my_finance.db'
+LEGACY = Path(os.getenv('APPDATA', str(Path.home()))) / 'MyFinance' / 'my_finance.db'
+if not DB_PATH.exists() and LEGACY.exists(): shutil.copy2(LEGACY, DB_PATH)
 
-THEMES = {
-    "Светлая · зелёная": {"bg":"#f5f7f5","panel":"#ffffff","panel2":"#edf2ee","text":"#202923","muted":"#758078","accent":"#27845b","accent2":"#dceee4","red":"#d65b55","line":"#e1e8e2"},
-    "Светлая · синяя": {"bg":"#f4f7fb","panel":"#ffffff","panel2":"#eaf0f8","text":"#202936","muted":"#748195","accent":"#3478c8","accent2":"#e0ebfa","red":"#d65b55","line":"#dfe6ef"},
-    "Светлая · графит": {"bg":"#f4f4f5","panel":"#ffffff","panel2":"#ededf0","text":"#242428","muted":"#77777f","accent":"#555b66","accent2":"#e6e7ea","red":"#d65b55","line":"#e3e3e6"},
-    "Тёмная · зелёная": {"bg":"#171c19","panel":"#202823","panel2":"#2a342d","text":"#edf3ee","muted":"#9aa79d","accent":"#55b987","accent2":"#294b39","red":"#f07870","line":"#354139"},
-    "Тёмная · синяя": {"bg":"#171c25","panel":"#222b38","panel2":"#2c3949","text":"#edf2fa","muted":"#9aa9bd","accent":"#70a9ef","accent2":"#2b405b","red":"#f07870","line":"#384557"},
-    "Тёмная · графит": {"bg":"#19191c","panel":"#252529","panel2":"#303035","text":"#f0f0f2","muted":"#a1a1a8","accent":"#b3b7c1","accent2":"#3a3b42","red":"#f07870","line":"#3b3b42"},
-}
+PALETTES = {
+ 'Светлая · зелёная': ('#f3f6f3','#ffffff','#202923','#27845b','#dceee4','#dfe7e0'),
+ 'Светлая · синяя': ('#f2f5fa','#ffffff','#202936','#3478c8','#e0ebfa','#dfe6ef'),
+ 'Светлая · графит': ('#f2f2f4','#ffffff','#242428','#555b66','#e6e7ea','#e1e1e5'),
+ 'Тёмная · зелёная': ('#171c19','#222923','#edf3ee','#55b987','#294b39','#354139'),
+ 'Тёмная · синяя': ('#171c25','#222b38','#edf2fa','#70a9ef','#2b405b','#384557'),
+ 'Тёмная · графит': ('#19191c','#252529','#f0f0f2','#b3b7c1','#3a3b42','#3b3b42')}
 
-def money(value):
-    return f"{float(value or 0):,.2f}".replace(",", " ").replace(".", ",")
+def fmt(v): return f'{float(v or 0):,.2f}'.replace(',', ' ').replace('.', ',')
+def num(s): return float(str(s).replace(' ', '').replace('\u00a0','').replace(',', '.'))
+def ask_num(parent, title, label):
+    s, ok = QInputDialog.getText(parent,title,label)
+    if not ok: return None
+    try: return num(s)
+    except: QMessageBox.warning(parent,'Ошибка','Введи корректное число.'); return None
 
-def parse_money(value):
-    return float(value.strip().replace(" ", "").replace("\u00a0", "").replace(",", "."))
-
-class App(tk.Tk):
+class Chart(FigureCanvasQTAgg):
     def __init__(self):
-        super().__init__()
-        self.title(APP_NAME)
-        self.geometry("1240x800")
-        self.minsize(980, 650)
-        self.db = sqlite3.connect(DB_PATH)
-        self.db.execute("""CREATE TABLE IF NOT EXISTS transactions(
-            id INTEGER PRIMARY KEY, date TEXT NOT NULL, kind TEXT NOT NULL,
-            category TEXT NOT NULL, amount REAL NOT NULL, note TEXT)""")
-        self.db.execute("CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY, title TEXT, target REAL, saved REAL)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS investments(id INTEGER PRIMARY KEY, title TEXT, amount REAL, note TEXT)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
-        self.db.commit()
-        self.theme_name = self.setting("theme", "Светлая · зелёная")
-        if self.theme_name not in THEMES: self.theme_name = "Светлая · зелёная"
-        self.colors = THEMES[self.theme_name]
-        self.selected_tx_id = None
-        self.configure(bg=self.colors["bg"])
-        self.style()
-        self.build_shell()
-        self.show_page("Операции")
-        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.fig=Figure(figsize=(7,2.4), tight_layout=True); self.ax=self.fig.add_subplot(111)
+        super().__init__(self.fig); self.setMinimumHeight(230)
 
-    def setting(self, key, default):
-        try:
-            row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-            return row[0] if row else default
-        except sqlite3.OperationalError:
-            return default
+class App(QMainWindow):
+ def __init__(self):
+    super().__init__(); self.setWindowTitle('My Finance'); self.resize(1240,800); self.setMinimumSize(980,650)
+    self.db=sqlite3.connect(DB_PATH); self.db.row_factory=sqlite3.Row
+    self.db.executescript('''CREATE TABLE IF NOT EXISTS transactions(id INTEGER PRIMARY KEY,date TEXT NOT NULL,kind TEXT NOT NULL,category TEXT NOT NULL,amount REAL NOT NULL,note TEXT);
+    CREATE TABLE IF NOT EXISTS goals(id INTEGER PRIMARY KEY,title TEXT,target REAL,saved REAL);
+    CREATE TABLE IF NOT EXISTS investments(id INTEGER PRIMARY KEY,title TEXT,amount REAL,note TEXT);
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE IF NOT EXISTS bonds(id INTEGER PRIMARY KEY,name TEXT NOT NULL,quantity INTEGER NOT NULL,price REAL NOT NULL,nominal REAL NOT NULL,rate REAL NOT NULL,coupon REAL NOT NULL,frequency INTEGER NOT NULL,maturity TEXT NOT NULL);'''); self.db.commit()
+    row=self.db.execute("SELECT value FROM settings WHERE key='theme'").fetchone(); self.theme=row[0] if row and row[0] in PALETTES else 'Светлая · зелёная'
+    self.build(); self.apply_theme(); self.show_page('Операции')
+ def build(self):
+    root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
+    self.side=QFrame(); self.side.setFixedWidth(205); sl=QVBoxLayout(self.side); sl.setContentsMargins(15,22,15,15)
+    brand=QLabel('◆  MY FINANCE'); brand.setFont(QFont('Segoe UI',16,QFont.Bold)); sl.addWidget(brand); sl.addWidget(QLabel('ЛИЧНЫЙ ФИНАНСОВЫЙ УЧЁТ'))
+    self.nav={}
+    for name in ['Операции','Аналитика','Накопления','Облигации','Настройки']:
+      b=QPushButton(name); b.setCursor(Qt.PointingHandCursor); b.clicked.connect(lambda checked=False,n=name:self.show_page(n)); sl.addWidget(b); self.nav[name]=b
+    sl.addStretch(); self.side_summary=QLabel(); sl.addWidget(self.side_summary); layout.addWidget(self.side)
+    self.body=QWidget(); self.body_layout=QVBoxLayout(self.body); self.body_layout.setContentsMargins(25,22,25,20); layout.addWidget(self.body,1)
+ def apply_theme(self):
+    bg,panel,fg,accent,soft,line=PALETTES[self.theme]
+    self.setStyleSheet(f'''QMainWindow,QWidget{{background:{bg};color:{fg};font-family:'Segoe UI';font-size:10pt}} QFrame#panel,QGroupBox{{background:{panel};border:1px solid {line};border-radius:9px}} QPushButton{{background:{soft};border:0;border-radius:6px;padding:8px 12px}} QPushButton:hover{{border:1px solid {accent}}} QPushButton#primary{{background:{accent};color:white;font-weight:600}} QLineEdit,QComboBox,QDateEdit,QSpinBox,QDoubleSpinBox{{background:{panel};border:1px solid {line};border-radius:5px;padding:7px;min-height:20px}} QTableWidget{{background:{panel};alternate-background-color:{bg};gridline-color:{line};border:1px solid {line};selection-background-color:{soft}}} QHeaderView::section{{background:{soft};padding:8px;border:0;font-weight:600}}''')
+    for n,b in self.nav.items(): b.setStyleSheet(f'background:{soft if n==getattr(self,"page","") else panel};text-align:left;padding:11px;color:{accent if n==getattr(self,"page","") else fg};font-weight:600')
+ def clear(self):
+    while self.body_layout.count():
+      item=self.body_layout.takeAt(0); w=item.widget()
+      if w: w.deleteLater()
+ def heading(self,title,sub=''):
+    h=QLabel(title); h.setFont(QFont('Segoe UI',22,QFont.Bold)); self.body_layout.addWidget(h)
+    if sub: s=QLabel(sub); s.setStyleSheet('color:#87918a'); self.body_layout.addWidget(s)
+ def panel(self):
+    w=QFrame(); w.setObjectName('panel'); return w
+ def button(self,text,fn,primary=False):
+    b=QPushButton(text); b.clicked.connect(fn)
+    if primary: b.setObjectName('primary')
+    return b
+ def show_page(self,name):
+    self.page=name; self.clear(); self.apply_theme()
+    for n,b in self.nav.items(): b.setStyleSheet(f'text-align:left;padding:11px;background:{PALETTES[self.theme][4] if n==name else PALETTES[self.theme][1]};color:{PALETTES[self.theme][3] if n==name else PALETTES[self.theme][2]};font-weight:600')
+    {'Операции':self.transactions,'Аналитика':self.analytics,'Накопления':self.goals,'Облигации':self.bonds,'Настройки':self.settings}[name]()
+    self.update_summary()
+ def update_summary(self):
+    r=dict(self.db.execute('SELECT kind,SUM(amount) FROM transactions GROUP BY kind').fetchall()); inc=r.get('Доход',0) or 0; exp=r.get('Расход',0) or 0
+    self.side_summary.setText(f'ДОХОДЫ   {fmt(inc)} ₽\nРАСХОДЫ  {fmt(exp)} ₽\n\nДанные хранятся локально')
+ def table(self,headers,rows):
+    t=QTableWidget(len(rows),len(headers)); t.setHorizontalHeaderLabels(headers); t.setAlternatingRowColors(True); t.setEditTriggers(QAbstractItemView.NoEditTriggers); t.setSelectionBehavior(QAbstractItemView.SelectRows); t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    for i,row in enumerate(rows):
+      for j,val in enumerate(row): t.setItem(i,j,QTableWidgetItem(str(val if val is not None else '')))
+    return t
+ def transactions(self):
+    self.heading('Операции','Добавляй и редактируй доходы и расходы. Все записи сохраняются локально.')
+    form=self.panel(); fl=QFormLayout(form); self.tx_date=QDateEdit(); self.tx_date.setCalendarPopup(True); self.tx_date.setDate(date.today()); self.tx_kind=QComboBox(); self.tx_kind.addItems(['Доход','Расход']); self.tx_cat=QLineEdit(); self.tx_cat.setPlaceholderText('Например, Продукты'); self.tx_amount=QLineEdit(); self.tx_amount.setPlaceholderText('0,00'); self.tx_note=QLineEdit(); self.tx_note.setPlaceholderText('Комментарий')
+    row=QHBoxLayout();
+    for label,w in [('Дата',self.tx_date),('Тип',self.tx_kind),('Категория',self.tx_cat),('Сумма, ₽',self.tx_amount),('Комментарий',self.tx_note)]: row.addWidget(w,1)
+    fl.addRow(row); actions=QHBoxLayout(); actions.addWidget(self.button('＋ Добавить',self.add_tx,True)); actions.addWidget(self.button('Сохранить изменения',self.edit_tx)); actions.addWidget(self.button('Удалить',self.delete_tx)); actions.addStretch(); fl.addRow(actions); self.body_layout.addWidget(form)
+    bar=QHBoxLayout(); self.tx_filter=QComboBox(); self.tx_filter.addItems(['Все','Доход','Расход']); self.tx_filter.currentIndexChanged.connect(self.refresh_tx); bar.addWidget(QLabel('Фильтр:')); bar.addWidget(self.tx_filter); bar.addStretch(); self.body_layout.addLayout(bar)
+    self.tx_table=QTableWidget(); self.tx_table.setColumnCount(6); self.tx_table.setHorizontalHeaderLabels(['ID','Дата','Тип','Категория','Сумма, ₽','Комментарий']); self.tx_table.setColumnHidden(0,True); self.tx_table.setSelectionBehavior(QAbstractItemView.SelectRows); self.tx_table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.tx_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); self.tx_table.itemSelectionChanged.connect(self.pick_tx); self.body_layout.addWidget(self.tx_table,1); self.refresh_tx()
+ def refresh_tx(self):
+    if not hasattr(self,'tx_table'): return
+    kind=self.tx_filter.currentText(); q='SELECT * FROM transactions'; args=[]
+    if kind!='Все': q+=' WHERE kind=?'; args=[kind]
+    q+=' ORDER BY date DESC,id DESC'; rows=self.db.execute(q,args).fetchall(); self.tx_table.setRowCount(len(rows))
+    for i,r in enumerate(rows):
+      vals=[r['id'],r['date'],r['kind'],r['category'],fmt(r['amount']),r['note'] or '']
+      for j,v in enumerate(vals): self.tx_table.setItem(i,j,QTableWidgetItem(str(v)))
+ def pick_tx(self):
+    i=self.tx_table.currentRow()
+    if i<0:return
+    self.selected_id=int(self.tx_table.item(i,0).text()); r=self.db.execute('SELECT * FROM transactions WHERE id=?',(self.selected_id,)).fetchone(); self.tx_date.setDate(datetime.strptime(r['date'],'%Y-%m-%d').date()); self.tx_kind.setCurrentText(r['kind']); self.tx_cat.setText(r['category']); self.tx_amount.setText(str(r['amount'])); self.tx_note.setText(r['note'] or '')
+ def add_tx(self):
+    try:
+      d=self.tx_date.date().toString('yyyy-MM-dd'); kind=self.tx_kind.currentText(); cat=self.tx_cat.text().strip(); a=num(self.tx_amount.text());
+      if not cat or a<=0: raise ValueError()
+    except: QMessageBox.warning(self,'Проверь данные','Укажи категорию и сумму больше нуля.'); return
+    self.db.execute('INSERT INTO transactions(date,kind,category,amount,note) VALUES(?,?,?,?,?)',(d,kind,cat,a,self.tx_note.text().strip())); self.db.commit(); self.tx_cat.clear(); self.tx_amount.clear(); self.tx_note.clear(); self.refresh_tx(); self.update_summary()
+ def edit_tx(self):
+    if not hasattr(self,'selected_id'): QMessageBox.information(self,'Выбор','Выбери запись в таблице.'); return
+    try:
+      a=num(self.tx_amount.text()); cat=self.tx_cat.text().strip();
+      if a<=0 or not cat: raise ValueError()
+      self.db.execute('UPDATE transactions SET date=?,kind=?,category=?,amount=?,note=? WHERE id=?',(self.tx_date.date().toString('yyyy-MM-dd'),self.tx_kind.currentText(),cat,a,self.tx_note.text().strip(),self.selected_id)); self.db.commit(); self.refresh_tx(); self.update_summary()
+    except: QMessageBox.warning(self,'Ошибка','Проверь сумму и категорию.')
+ def delete_tx(self):
+    if not hasattr(self,'selected_id'): return
+    if QMessageBox.question(self,'Удалить','Удалить выбранную операцию?')==QMessageBox.Yes:
+      self.db.execute('DELETE FROM transactions WHERE id=?',(self.selected_id,)); self.db.commit(); del self.selected_id; self.refresh_tx(); self.update_summary()
+ def analytics(self):
+    self.heading('Аналитика','Сводка, динамика по месяцам и расходы по категориям.')
+    filt=QHBoxLayout(); self.a_from=QDateEdit(); self.a_from.setCalendarPopup(True); self.a_from.setDate(date(date.today().year,1,1)); self.a_to=QDateEdit(); self.a_to.setCalendarPopup(True); self.a_to.setDate(date.today()); self.a_cat=QComboBox(); self.a_cat.addItem('Все категории'); self.a_cat.addItems([r[0] for r in self.db.execute('SELECT DISTINCT category FROM transactions ORDER BY category')]); self.a_cat.setEditable(True); b=self.button('Применить',self.refresh_analytics,True)
+    for w in [QLabel('С'),self.a_from,QLabel('По'),self.a_to,QLabel('Категория'),self.a_cat,b]: filt.addWidget(w)
+    self.body_layout.addLayout(filt); self.metrics=QHBoxLayout(); self.body_layout.addLayout(self.metrics); self.chart=Chart(); self.body_layout.addWidget(self.chart,1); self.refresh_analytics()
+ def refresh_analytics(self):
+    if not hasattr(self,'chart'):return
+    start=self.a_from.date().toString('yyyy-MM-dd'); end=self.a_to.date().toString('yyyy-MM-dd'); cat=self.a_cat.currentText()
+    q='SELECT kind,SUM(amount) FROM transactions WHERE date BETWEEN ? AND ?'; args=[start,end]
+    if cat!='Все категории': q+=' AND category=?'; args.append(cat)
+    q+=' GROUP BY kind'; sums=dict(self.db.execute(q,args).fetchall()); inc=sums.get('Доход') or 0; exp=sums.get('Расход') or 0
+    while self.metrics.count(): self.metrics.takeAt(0).widget().deleteLater()
+    for title,val in [('Доходы',inc),('Расходы',exp),('Баланс',inc-exp)]:
+      box=self.panel(); lay=QVBoxLayout(box); lab=QLabel(title); val_lab=QLabel(fmt(val)+' ₽'); val_lab.setFont(QFont('Segoe UI',16,QFont.Bold)); lay.addWidget(lab); lay.addWidget(val_lab); self.metrics.addWidget(box)
+    months=[]; incomes=[]; expenses=[]
+    for m in range(1,13):
+      key=f'{date.today().year}-{m:02d}'; r=self.db.execute("SELECT kind,SUM(amount) FROM transactions WHERE substr(date,1,7)=?"+(" AND category=?" if cat!='Все категории' else '')+' GROUP BY kind', (key,cat) if cat!='Все категории' else (key,)).fetchall(); d=dict(r); months.append(key[5:]); incomes.append(d.get('Доход') or 0); expenses.append(d.get('Расход') or 0)
+    self.chart.ax.clear(); x=list(range(12)); self.chart.ax.bar([i-.18 for i in x],incomes,width=.36,label='Доходы'); self.chart.ax.bar([i+.18 for i in x],expenses,width=.36,label='Расходы'); self.chart.ax.set_xticks(x,months); self.chart.ax.legend(frameon=False); self.chart.ax.grid(axis='y',alpha=.2); self.chart.draw()
+ def goals(self):
+    self.heading('Накопления','Цели и прогресс накоплений.')
+    f=self.panel(); l=QHBoxLayout(f); self.goal_name=QLineEdit(); self.goal_name.setPlaceholderText('Название цели'); self.goal_target=QLineEdit(); self.goal_target.setPlaceholderText('Целевая сумма'); self.goal_saved=QLineEdit(); self.goal_saved.setPlaceholderText('Уже накоплено'); l.addWidget(self.goal_name); l.addWidget(self.goal_target); l.addWidget(self.goal_saved); l.addWidget(self.button('Добавить цель',self.add_goal,True)); self.body_layout.addWidget(f)
+    self.goal_list=QVBoxLayout(); self.body_layout.addLayout(self.goal_list); self.refresh_goals(); self.body_layout.addStretch()
+ def refresh_goals(self):
+    while self.goal_list.count(): self.goal_list.takeAt(0).widget().deleteLater()
+    for r in self.db.execute('SELECT * FROM goals ORDER BY id DESC'):
+      box=self.panel(); l=QVBoxLayout(box); l.addWidget(QLabel(f"{r['title']}  ·  {fmt(r['saved'])} / {fmt(r['target'])} ₽")); p=QProgressBar(); p.setValue(min(100,int(r['saved']/r['target']*100)) if r['target'] else 0); l.addWidget(p); row=QHBoxLayout(); row.addWidget(self.button('Пополнить',lambda _,gid=r['id']:self.topup(gid))); row.addWidget(self.button('Удалить',lambda _,gid=r['id']:self.remove_goal(gid))); row.addStretch(); l.addLayout(row); self.goal_list.addWidget(box)
+ def add_goal(self):
+    try:
+      title=self.goal_name.text().strip(); target=num(self.goal_target.text()); saved=num(self.goal_saved.text() or '0');
+      if not title or target<=0 or saved<0: raise ValueError()
+      self.db.execute('INSERT INTO goals(title,target,saved) VALUES(?,?,?)',(title,target,saved)); self.db.commit(); self.goal_name.clear(); self.goal_target.clear(); self.goal_saved.clear(); self.refresh_goals()
+    except: QMessageBox.warning(self,'Ошибка','Проверь название и суммы.')
+ def topup(self,gid):
+    a=ask_num(self,'Пополнить','Сумма пополнения, ₽')
+    if a and a>0:self.db.execute('UPDATE goals SET saved=saved+? WHERE id=?',(a,gid)); self.db.commit(); self.refresh_goals()
+ def remove_goal(self,gid):
+    if QMessageBox.question(self,'Удалить','Удалить цель?')==QMessageBox.Yes:self.db.execute('DELETE FROM goals WHERE id=?',(gid,)); self.db.commit(); self.refresh_goals()
+ def bonds(self):
+    self.heading('Инвестиции · облигации','Добавляй покупки и параметры выпуска — расчёт купонов выполняется автоматически.')
+    f=self.panel(); form=QFormLayout(f); self.b_name=QLineEdit(); self.b_name.setPlaceholderText('Например, ОФЗ 262xx'); self.b_qty=QSpinBox(); self.b_qty.setRange(1,10000000); self.b_price=QDoubleSpinBox(); self.b_price.setRange(.01,10000000); self.b_price.setValue(1000); self.b_nom=QDoubleSpinBox(); self.b_nom.setRange(.01,10000000); self.b_nom.setValue(1000); self.b_rate=QDoubleSpinBox(); self.b_rate.setRange(0,100); self.b_rate.setDecimals(3); self.b_rate.setSuffix(' % годовых'); self.b_coupon=QDoubleSpinBox(); self.b_coupon.setRange(0,1000000); self.b_coupon.setSuffix(' ₽ / облигацию'); self.b_freq=QComboBox(); self.b_freq.addItems(['1','2','4','12']); self.b_mat=QDateEdit(); self.b_mat.setCalendarPopup(True); self.b_mat.setDate(date(date.today().year+3, date.today().month, min(date.today().day,28)))
+    form.addRow('Название выпуска',self.b_name); row=QHBoxLayout(); row.addWidget(QLabel('Количество')); row.addWidget(self.b_qty); row.addWidget(QLabel('Цена покупки, ₽')); row.addWidget(self.b_price); row.addWidget(QLabel('Номинал, ₽')); row.addWidget(self.b_nom); form.addRow(row); row2=QHBoxLayout(); row2.addWidget(QLabel('Ставка')); row2.addWidget(self.b_rate); row2.addWidget(QLabel('Купон (если задан суммой)')); row2.addWidget(self.b_coupon); row2.addWidget(QLabel('Выплат в год')); row2.addWidget(self.b_freq); form.addRow(row2); form.addRow('Погашение',self.b_mat); form.addRow(self.button('＋ Добавить облигации',self.add_bond,True)); self.body_layout.addWidget(f)
+    self.b_table=QTableWidget(); self.b_table.setColumnCount(8); self.b_table.setHorizontalHeaderLabels(['Выпуск','Кол-во','Вложено, ₽','Купон / шт.','Купонов в год','Доход / год, ₽','Погашение','']); self.b_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch); self.b_table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.body_layout.addWidget(self.b_table,1); self.refresh_bonds()
+ def add_bond(self):
+    name=self.b_name.text().strip()
+    if not name: QMessageBox.warning(self,'Ошибка','Укажи название облигации.'); return
+    qty=self.b_qty.value(); price=self.b_price.value(); nominal=self.b_nom.value(); freq=int(self.b_freq.currentText()); rate=self.b_rate.value(); coupon=self.b_coupon.value(); mat=self.b_mat.date().toString('yyyy-MM-dd')
+    self.db.execute('INSERT INTO bonds(name,quantity,price,nominal,rate,coupon,frequency,maturity) VALUES(?,?,?,?,?,?,?,?)',(name,qty,price,nominal,rate,coupon,freq,mat)); self.db.commit(); self.b_name.clear(); self.refresh_bonds()
+ def refresh_bonds(self):
+    if not hasattr(self,'b_table'):return
+    rows=self.db.execute('SELECT * FROM bonds ORDER BY id DESC').fetchall(); self.b_table.setRowCount(len(rows)); total=0
+    for i,r in enumerate(rows):
+      cp=r['coupon'] if r['coupon']>0 else r['nominal']*r['rate']/100/r['frequency']; annual=cp*r['frequency']*r['quantity']; total+=annual; vals=[r['name'],r['quantity'],fmt(r['price']*r['quantity']),fmt(cp),r['frequency'],fmt(annual),r['maturity'],'Удалить']
+      for j,v in enumerate(vals): self.b_table.setItem(i,j,QTableWidgetItem(str(v)))
+      self.b_table.item(i,7).setData(Qt.UserRole,r['id'])
+    self.b_table.cellClicked.connect(self.bond_click); self.bond_total.setText(f'Ожидаемый купонный доход в год: {fmt(total)} ₽') if hasattr(self,'bond_total') else None
+    if not hasattr(self,'bond_total'): self.bond_total=QLabel(f'Ожидаемый купонный доход в год: {fmt(total)} ₽'); self.body_layout.insertWidget(2,self.bond_total)
+    else:self.bond_total.setText(f'Ожидаемый купонный доход в год: {fmt(total)} ₽')
+ def bond_click(self,row,col):
+    if col==7:
+      item=self.b_table.item(row,7); gid=item.data(Qt.UserRole)
+      if QMessageBox.question(self,'Удалить','Удалить эту облигацию из списка?')==QMessageBox.Yes:self.db.execute('DELETE FROM bonds WHERE id=?',(gid,)); self.db.commit(); self.refresh_bonds()
+ def settings(self):
+    self.heading('Настройки','Темы, резервная копия и перенос данных между компьютерами.')
+    box=self.panel(); l=QVBoxLayout(box); l.addWidget(QLabel('Цветовая тема')); self.theme_combo=QComboBox(); self.theme_combo.addItems(PALETTES); self.theme_combo.setCurrentText(self.theme); l.addWidget(self.theme_combo); l.addWidget(self.button('Применить тему',self.set_theme,True)); l.addWidget(QLabel(f'База данных: {DB_PATH}')); row=QHBoxLayout(); row.addWidget(self.button('Создать резервную копию',self.backup)); row.addWidget(self.button('Экспорт операций CSV',self.export_csv)); row.addStretch(); l.addLayout(row); l.addWidget(QLabel('Для переноса скопируй MyFinance.exe вместе с папкой MyFinance_Data. При обновлении заменяй только EXE.')); self.body_layout.addWidget(box); self.body_layout.addStretch()
+ def set_theme(self):
+    self.theme=self.theme_combo.currentText(); self.db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('theme',?)",(self.theme,)); self.db.commit(); self.apply_theme(); self.show_page('Настройки')
+ def backup(self):
+    path,_=QFileDialog.getSaveFileName(self,'Сохранить резервную копию','my_finance_backup.db','SQLite (*.db)')
+    if path:self.db.commit(); shutil.copy2(DB_PATH,path); QMessageBox.information(self,'Готово','Резервная копия сохранена.')
+ def export_csv(self):
+    path,_=QFileDialog.getSaveFileName(self,'Экспорт операций','my_finance_operations.csv','CSV (*.csv)')
+    if path:
+      with open(path,'w',newline='',encoding='utf-8-sig') as f:
+       w=csv.writer(f,delimiter=';'); w.writerow(['Дата','Тип','Категория','Сумма','Комментарий']); w.writerows(self.db.execute('SELECT date,kind,category,amount,note FROM transactions ORDER BY date,id'))
+      QMessageBox.information(self,'Готово','Операции экспортированы.')
+ def closeEvent(self,event): self.db.commit(); self.db.close(); event.accept()
 
-    def save_setting(self, key, value):
-        self.db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
-        self.db.commit()
-
-    def style(self):
-        c=self.colors; s=ttk.Style(self); s.theme_use("clam")
-        s.configure("Treeview", background=c["panel"], foreground=c["text"], fieldbackground=c["panel"],
-                    rowheight=31, borderwidth=0, font=("Segoe UI", 9))
-        s.configure("Treeview.Heading", background=c["panel2"], foreground=c["accent"],
-                    relief="flat", font=("Segoe UI", 9, "bold"))
-        s.map("Treeview", background=[("selected",c["accent2"])], foreground=[("selected",c["text"])])
-        s.configure("TCombobox", fieldbackground=c["panel2"], background=c["panel2"], foreground=c["text"], arrowcolor=c["accent"])
-        s.configure("Vertical.TScrollbar", background=c["panel2"], troughcolor=c["bg"], arrowcolor=c["muted"])
-
-    def build_shell(self):
-        c=self.colors
-        self.sidebar=tk.Frame(self,bg=c["panel"],width=215); self.sidebar.pack(side="left",fill="y"); self.sidebar.pack_propagate(False)
-        tk.Label(self.sidebar,text="◆  MY FINANCE",bg=c["panel"],fg=c["accent"],font=("Segoe UI",16,"bold")).pack(anchor="w",padx=19,pady=(26,3))
-        tk.Label(self.sidebar,text="ЛИЧНЫЙ ФИНАНСОВЫЙ УЧЁТ",bg=c["panel"],fg=c["muted"],font=("Segoe UI",7)).pack(anchor="w",padx=20,pady=(0,26))
-        self.nav={}
-        for name,ico in [("Операции","⇄"),("Аналитика","▥"),("Накопления","◎"),("Инвестиции","◇"),("Настройки","⚙")]:
-            b=tk.Button(self.sidebar,text=f"  {ico}   {name}",anchor="w",command=lambda n=name:self.show_page(n),
-                bg=c["panel"],fg=c["text"],activebackground=c["panel2"],activeforeground=c["accent"],
-                bd=0,font=("Segoe UI",10),padx=16,pady=12,cursor="hand2")
-            b.pack(fill="x",padx=8,pady=2); self.nav[name]=b
-        tk.Frame(self.sidebar,bg=c["line"],height=1).pack(fill="x",padx=17,pady=15)
-        self.side_total=tk.Label(self.sidebar,text="",bg=c["panel"],fg=c["muted"],font=("Segoe UI",8),justify="left")
-        self.side_total.pack(side="bottom",anchor="w",padx=18,pady=18)
-        self.main=tk.Frame(self,bg=c["bg"]); self.main.pack(side="left",fill="both",expand=True,padx=27,pady=23)
-        self.update_sidebar_total()
-
-    def update_sidebar_total(self):
-        inc,exp,_=self.totals()
-        self.side_total.config(text=f"ДОХОДЫ   {money(inc)} ₽\nРАСХОДЫ  {money(exp)} ₽\n\nДанные хранятся локально")
-
-    def clear(self):
-        for w in self.main.winfo_children(): w.destroy()
-
-    def heading(self,title,sub=""):
-        c=self.colors
-        tk.Label(self.main,text=title,bg=c["bg"],fg=c["text"],font=("Segoe UI",22,"bold")).pack(anchor="w")
-        if sub: tk.Label(self.main,text=sub,bg=c["bg"],fg=c["muted"],font=("Segoe UI",9)).pack(anchor="w",pady=(3,16))
-
-    def card(self,parent,title,value,color=None):
-        c=self.colors; f=tk.Frame(parent,bg=c["panel"],highlightbackground=c["line"],highlightthickness=1)
-        f.pack(side="left",fill="both",expand=True,padx=(0,10),ipady=10)
-        tk.Label(f,text=title,bg=c["panel"],fg=c["muted"],font=("Segoe UI",9)).pack(anchor="w",padx=14,pady=(9,4))
-        tk.Label(f,text=value,bg=c["panel"],fg=color or c["accent"],font=("Segoe UI",17,"bold")).pack(anchor="w",padx=14)
-
-    def totals(self):
-        rows=self.db.execute("SELECT kind,COALESCE(SUM(amount),0) FROM transactions GROUP BY kind").fetchall()
-        d=dict(rows); i=d.get("Доход",0); e=d.get("Расход",0)
-        return i,e,i-e
-
-    def show_page(self,name):
-        self.clear()
-        for n,b in self.nav.items():
-            b.configure(bg=self.colors["accent2"] if n==name else self.colors["panel"],
-                        fg=self.colors["accent"] if n==name else self.colors["text"])
-        self.page=name
-        {"Операции":self.transactions,"Аналитика":self.analytics,"Накопления":self.goals,
-         "Инвестиции":self.investments,"Настройки":self.settings_page}[name]()
-
-    def make_tree(self,parent,columns,height=12):
-        c=self.colors
-        tree=ttk.Treeview(parent,columns=[x[0] for x in columns],show="headings",height=height)
-        for key,label,width,anchor in columns:
-            tree.heading(key,text=label); tree.column(key,width=width,anchor=anchor)
-        tree.pack(fill="both",expand=True)
-        return tree
-
-    def transactions(self):
-        c=self.colors; self.heading("Операции","Добавляй, фильтруй и редактируй доходы и расходы.")
-        form=tk.Frame(self.main,bg=c["panel"],padx=12,pady=11,highlightbackground=c["line"],highlightthickness=1); form.pack(fill="x",pady=(0,12))
-        self.txvars={k:tk.StringVar() for k in ("date","kind","category","amount","note")}
-        self.txvars["date"].set(date.today().isoformat()); self.txvars["kind"].set("Расход")
-        fields=[("Дата · ГГГГ-ММ-ДД","date",15),("Тип","kind",12),("Категория · любая","category",17),("Сумма · ₽","amount",15),("Комментарий","note",24)]
-        for label,key,width in fields:
-            box=tk.Frame(form,bg=c["panel"]); box.pack(side="left",padx=4)
-            tk.Label(box,text=label,bg=c["panel"],fg=c["muted"],font=("Segoe UI",8)).pack(anchor="w")
-            if key=="kind": w=ttk.Combobox(box,textvariable=self.txvars[key],values=["Доход","Расход"],state="readonly",width=width)
-            else: w=tk.Entry(box,textvariable=self.txvars[key],bg=c["panel2"],fg=c["text"],insertbackground=c["text"],relief="flat",width=width,font=("Segoe UI",9))
-            w.pack(ipady=6,pady=(4,0))
-        actions=tk.Frame(form,bg=c["panel"]); actions.pack(side="left",padx=7,pady=(15,0))
-        self.btn(actions,"＋ Добавить",self.add_tx,primary=True).pack(side="left",padx=2)
-        self.btn(actions,"Сохранить",self.update_tx).pack(side="left",padx=2)
-        self.btn(actions,"Очистить",self.clear_tx_form).pack(side="left",padx=2)
-        self.btn(actions,"Удалить",self.delete_tx,danger=True).pack(side="left",padx=2)
-
-        bar=tk.Frame(self.main,bg=c["bg"]); bar.pack(fill="x",pady=(0,8))
-        tk.Label(bar,text="Показать:",bg=c["bg"],fg=c["muted"],font=("Segoe UI",9)).pack(side="left")
-        self.tx_filter=tk.StringVar(value="Все")
-        cb=ttk.Combobox(bar,textvariable=self.tx_filter,values=["Все","Доход","Расход"],state="readonly",width=10); cb.pack(side="left",padx=7)
-        cb.bind("<<ComboboxSelected>>",lambda e:self.refresh_transactions())
-        self.view_mode=tk.StringVar(value="Таблица")
-        ttk.Combobox(bar,textvariable=self.view_mode,values=["Таблица","Список"],state="readonly",width=10).pack(side="right")
-        self.view_mode.trace_add("write",lambda *a:self.refresh_transactions())
-        self.tx_tree=self.make_tree(self.main,[("date","Дата",105,"w"),("kind","Тип",90,"w"),("category","Категория",155,"w"),("amount","Сумма, ₽",135,"e"),("note","Комментарий",360,"w")],height=13)
-        self.tx_tree.bind("<<TreeviewSelect>>",self.select_tx)
-        self.refresh_transactions()
-        tk.Label(self.main,text="Выбери запись в таблице, чтобы изменить её. Категории вводятся вручную.",bg=c["bg"],fg=c["muted"],font=("Segoe UI",8)).pack(anchor="w",pady=8)
-
-    def btn(self,parent,text,command,primary=False,danger=False):
-        c=self.colors
-        return tk.Button(parent,text=text,command=command,bg=c["accent"] if primary else c["panel2"],
-            fg="#ffffff" if primary else (c["red"] if danger else c["text"]),activebackground=c["accent2"],
-            activeforeground=c["text"],bd=0,padx=10,pady=7,font=("Segoe UI",8,"bold" if primary else "normal"),cursor="hand2")
-
-    def refresh_transactions(self):
-        if not hasattr(self,"tx_tree") or not self.tx_tree.winfo_exists(): return
-        for item in self.tx_tree.get_children(): self.tx_tree.delete(item)
-        filt=self.tx_filter.get()
-        q="SELECT id,date,kind,category,amount,note FROM transactions"
-        args=()
-        if filt!="Все": q+=" WHERE kind=?"; args=(filt,)
-        q+=" ORDER BY date DESC,id DESC"
-        for r in self.db.execute(q,args):
-            self.tx_tree.insert("","end",iid=str(r[0]),values=(r[1],r[2],r[3],money(r[4]),r[5] or ""))
-
-    def clear_tx_form(self):
-        if not hasattr(self,"txvars"): return
-        for v in self.txvars.values(): v.set("")
-        self.txvars["date"].set(date.today().isoformat()); self.txvars["kind"].set("Расход")
-        self.selected_tx_id=None
-        if hasattr(self,"tx_tree"):
-            for x in self.tx_tree.selection(): self.tx_tree.selection_remove(x)
-
-    def select_tx(self,event=None):
-        sel=self.tx_tree.selection()
-        if not sel:return
-        self.selected_tx_id=int(sel[0])
-        row=self.db.execute("SELECT date,kind,category,amount,note FROM transactions WHERE id=?",(self.selected_tx_id,)).fetchone()
-        for k,v in zip(("date","kind","category","amount","note"),row):
-            self.txvars[k].set(str(v if v is not None else ""))
-
-    def read_tx(self):
-        v={k:x.get().strip() for k,x in self.txvars.items()}
-        try:
-            datetime.strptime(v["date"],"%Y-%m-%d")
-            amount=parse_money(v["amount"])
-            if amount<=0 or not v["category"] or v["kind"] not in ("Доход","Расход"): raise ValueError()
-            return v,amount
-        except Exception:
-            messagebox.showerror("Проверь данные","Дата: ГГГГ-ММ-ДД. Укажи тип, категорию и сумму больше нуля.")
-            return None,None
-
-    def add_tx(self):
-        v,a=self.read_tx()
-        if v is None:return
-        self.db.execute("INSERT INTO transactions(date,kind,category,amount,note) VALUES(?,?,?,?,?)",(v["date"],v["kind"],v["category"],a,v["note"]))
-        self.db.commit(); self.clear_tx_form(); self.refresh_transactions(); self.update_sidebar_total()
-
-    def update_tx(self):
-        if not self.selected_tx_id:
-            messagebox.showinfo("Выбор записи","Сначала выбери операцию в таблице."); return
-        v,a=self.read_tx()
-        if v is None:return
-        self.db.execute("UPDATE transactions SET date=?,kind=?,category=?,amount=?,note=? WHERE id=?",(v["date"],v["kind"],v["category"],a,v["note"],self.selected_tx_id))
-        self.db.commit(); self.refresh_transactions(); self.update_sidebar_total()
-
-    def delete_tx(self):
-        if not self.selected_tx_id:
-            messagebox.showinfo("Выбор записи","Сначала выбери операцию в таблице."); return
-        if messagebox.askyesno("Удалить запись","Точно удалить выбранную операцию?"):
-            self.db.execute("DELETE FROM transactions WHERE id=?",(self.selected_tx_id,)); self.db.commit()
-            self.clear_tx_form(); self.refresh_transactions(); self.update_sidebar_total()
-
-    def goals(self):
-        c=self.colors; self.heading("Накопления","Финансовые цели и прогресс.")
-        f=tk.Frame(self.main,bg=c["panel"],padx=12,pady=12); f.pack(fill="x",pady=(0,12))
-        self.gvars=[tk.StringVar(),tk.StringVar(),tk.StringVar(value="0")]
-        for label,var in zip(["Цель","Нужно накопить, ₽","Уже есть, ₽"],self.gvars):
-            box=tk.Frame(f,bg=c["panel"]); box.pack(side="left",padx=6)
-            tk.Label(box,text=label,bg=c["panel"],fg=c["muted"],font=("Segoe UI",8)).pack(anchor="w")
-            tk.Entry(box,textvariable=var,bg=c["panel2"],fg=c["text"],relief="flat",width=23).pack(ipady=6,pady=4)
-        self.btn(f,"＋ Добавить цель",self.add_goal,True).pack(side="left",padx=12,pady=(14,0))
-        self.goal_list=tk.Frame(self.main,bg=c["bg"]); self.goal_list.pack(fill="both",expand=True); self.refresh_goals()
-
-    def refresh_goals(self):
-        if not hasattr(self,"goal_list") or not self.goal_list.winfo_exists():return
-        for w in self.goal_list.winfo_children():w.destroy()
-        for gid,title,target,saved in self.db.execute("SELECT id,title,target,saved FROM goals ORDER BY id DESC"):
-            f=tk.Frame(self.goal_list,bg=self.colors["panel"],padx=14,pady=10,highlightbackground=self.colors["line"],highlightthickness=1); f.pack(fill="x",pady=5)
-            pct=min(100,max(0,saved/target*100 if target else 0))
-            tk.Label(f,text=title,bg=self.colors["panel"],fg=self.colors["text"],font=("Segoe UI",11,"bold")).pack(anchor="w")
-            tk.Label(f,text=f"{money(saved)} ₽ из {money(target)} ₽ · {pct:.0f}%",bg=self.colors["panel"],fg=self.colors["muted"]).pack(anchor="w",pady=4)
-            cv=tk.Canvas(f,height=8,bg=self.colors["panel2"],highlightthickness=0); cv.pack(fill="x",pady=4); cv.update_idletasks()
-            cv.create_rectangle(0,0,max(1,cv.winfo_width()*pct/100),8,fill=self.colors["accent"],outline="")
-            row=tk.Frame(f,bg=self.colors["panel"]); row.pack(anchor="e")
-            self.btn(row,"＋ Пополнить",lambda x=gid:self.topup_goal(x)).pack(side="left",padx=3)
-            self.btn(row,"Удалить",lambda x=gid:self.remove_goal(x),danger=True).pack(side="left",padx=3)
-
-    def add_goal(self):
-        try:
-            title=self.gvars[0].get().strip(); target=parse_money(self.gvars[1].get()); saved=parse_money(self.gvars[2].get())
-            if not title or target<=0 or saved<0:raise ValueError()
-        except Exception:
-            messagebox.showerror("Проверь данные","Укажи название, цель больше нуля и накопленную сумму.");return
-        self.db.execute("INSERT INTO goals(title,target,saved) VALUES(?,?,?)",(title,target,saved));self.db.commit()
-        [v.set("") for v in self.gvars];self.gvars[2].set("0");self.refresh_goals()
-
-    def topup_goal(self,gid):
-        x=simpledialog.askstring("Пополнить цель","Сумма пополнения, ₽:")
-        if x is None:return
-        try:a=parse_money(x); assert a>0
-        except Exception:messagebox.showerror("Ошибка","Введи сумму больше нуля.");return
-        self.db.execute("UPDATE goals SET saved=saved+? WHERE id=?",(a,gid));self.db.commit();self.refresh_goals()
-
-    def remove_goal(self,gid):
-        if messagebox.askyesno("Удалить","Удалить эту цель?"):
-            self.db.execute("DELETE FROM goals WHERE id=?",(gid,));self.db.commit();self.refresh_goals()
-
-    def investments(self):
-        c=self.colors; self.heading("Инвестиции","Список активов и вложенных сумм. Это учёт, не расчёт доходности.")
-        f=tk.Frame(self.main,bg=c["panel"],padx=12,pady=12);f.pack(fill="x",pady=(0,12))
-        self.ivars=[tk.StringVar(),tk.StringVar(),tk.StringVar()]
-        for label,var in zip(["Актив / облигация","Сумма, ₽","Комментарий"],self.ivars):
-            b=tk.Frame(f,bg=c["panel"]);b.pack(side="left",padx=6)
-            tk.Label(b,text=label,bg=c["panel"],fg=c["muted"],font=("Segoe UI",8)).pack(anchor="w")
-            tk.Entry(b,textvariable=var,bg=c["panel2"],fg=c["text"],relief="flat",width=25).pack(ipady=6,pady=4)
-        self.btn(f,"＋ Добавить актив",self.add_inv,True).pack(side="left",padx=12,pady=(14,0))
-        self.inv_tree=self.make_tree(self.main,[("title","Актив",260,"w"),("amount","Сумма, ₽",150,"e"),("note","Комментарий",420,"w")],height=14)
-        self.refresh_inv();self.btn(self.main,"Удалить выбранный актив",self.delete_inv,danger=True).pack(anchor="e",pady=8)
-
-    def refresh_inv(self):
-        if not hasattr(self,"inv_tree") or not self.inv_tree.winfo_exists():return
-        for x in self.inv_tree.get_children():self.inv_tree.delete(x)
-        for r in self.db.execute("SELECT id,title,amount,note FROM investments ORDER BY id DESC"):
-            self.inv_tree.insert("","end",iid=str(r[0]),values=(r[1],money(r[2]),r[3] or ""))
-
-    def add_inv(self):
-        try:
-            title,amount,note=[v.get().strip() for v in self.ivars]; a=parse_money(amount)
-            if not title or a<=0:raise ValueError()
-        except Exception:messagebox.showerror("Ошибка","Укажи актив и сумму больше нуля.");return
-        self.db.execute("INSERT INTO investments(title,amount,note) VALUES(?,?,?)",(title,a,note));self.db.commit()
-        [v.set("") for v in self.ivars];self.refresh_inv()
-
-    def delete_inv(self):
-        s=self.inv_tree.selection()
-        if s and messagebox.askyesno("Удалить","Удалить выбранный актив?"):
-            self.db.execute("DELETE FROM investments WHERE id=?",(int(s[0]),));self.db.commit();self.refresh_inv()
-
-    def analytics(self):
-        c=self.colors;self.heading("Аналитика","Выбирай любой период и категорию — фильтр можно оставить пустым.")
-        bar=tk.Frame(self.main,bg=c["panel"],padx=12,pady=10);bar.pack(fill="x",pady=(0,12))
-        self.afrom=tk.StringVar(value=date.today().replace(day=1).isoformat())
-        self.ato=tk.StringVar(value=date.today().isoformat())
-        self.acat=tk.StringVar(value="Все категории")
-        self.akind=tk.StringVar(value="Все")
-        self.compare_from=tk.StringVar(value=(date.today().replace(day=1)-timedelta(days=1)).replace(day=1).isoformat())
-        self.compare_to=tk.StringVar(value=(date.today().replace(day=1)-timedelta(days=1)).isoformat())
-        for label,var,width in [("С даты",self.afrom,12),("По дату",self.ato,12),("Категория",self.acat,20),("Тип",self.akind,10)]:
-            box=tk.Frame(bar,bg=c["panel"]);box.pack(side="left",padx=5)
-            tk.Label(box,text=label,bg=c["panel"],fg=c["muted"],font=("Segoe UI",8)).pack(anchor="w")
-            if label=="Категория":
-                cats=["Все категории"]+[r[0] for r in self.db.execute("SELECT DISTINCT category FROM transactions ORDER BY category")]
-                w=ttk.Combobox(box,textvariable=var,values=cats,width=width)
-            elif label=="Тип":w=ttk.Combobox(box,textvariable=var,values=["Все","Доход","Расход"],state="readonly",width=width)
-            else:w=tk.Entry(box,textvariable=var,bg=c["panel2"],fg=c["text"],relief="flat",width=width)
-            w.pack(ipady=5,pady=3)
-        self.btn(bar,"Применить",self.refresh_analytics,True).pack(side="left",padx=8,pady=(13,0))
-        compare=tk.Frame(self.main,bg=c["panel"],padx=12,pady=9);compare.pack(fill="x",pady=(0,12))
-        tk.Label(compare,text="Сравнить с периодом:",bg=c["panel"],fg=c["muted"],font=("Segoe UI",8)).pack(side="left",padx=(0,8))
-        for label,var in [("С",self.compare_from),("По",self.compare_to)]:
-            tk.Label(compare,text=label,bg=c["panel"],fg=c["muted"]).pack(side="left")
-            tk.Entry(compare,textvariable=var,bg=c["panel2"],fg=c["text"],relief="flat",width=12).pack(side="left",padx=5,ipady=4)
-        self.btn(compare,"Сравнить",self.refresh_analytics).pack(side="left",padx=8)
-        self.analytics_body=tk.Frame(self.main,bg=c["bg"]);self.analytics_body.pack(fill="both",expand=True)
-        self.refresh_analytics()
-
-    def query_period(self,start,end,category,kind):
-        q="SELECT kind,COALESCE(SUM(amount),0) FROM transactions WHERE date BETWEEN ? AND ?"
-        args=[start,end]
-        if category and category!="Все категории":q+=" AND category=?";args.append(category)
-        if kind!="Все":q+=" AND kind=?";args.append(kind)
-        q+=" GROUP BY kind"
-        d=dict(self.db.execute(q,args).fetchall())
-        return d.get("Доход",0),d.get("Расход",0)
-
-    def refresh_analytics(self):
-        if not hasattr(self,"analytics_body") or not self.analytics_body.winfo_exists():return
-        for w in self.analytics_body.winfo_children():w.destroy()
-        try:
-            start,end=self.afrom.get().strip(),self.ato.get().strip()
-            datetime.strptime(start,"%Y-%m-%d");datetime.strptime(end,"%Y-%m-%d")
-            if start>end:raise ValueError()
-            cat=self.acat.get().strip() or "Все категории";kind=self.akind.get()
-            inc,exp=self.query_period(start,end,cat,kind)
-            pstart,pend=self.compare_from.get().strip(),self.compare_to.get().strip()
-            datetime.strptime(pstart,"%Y-%m-%d");datetime.strptime(pend,"%Y-%m-%d")
-            if pstart>pend:raise ValueError()
-            pi,pe=self.query_period(pstart,pend,cat,kind)
-        except Exception:
-            tk.Label(self.analytics_body,text="Проверь даты: используй формат ГГГГ-ММ-ДД, начало не позже конца.",bg=self.colors["bg"],fg=self.colors["red"]).pack(anchor="w");return
-        row=tk.Frame(self.analytics_body,bg=self.colors["bg"]);row.pack(fill="x",pady=5)
-        self.card(row,"Доходы",money(inc)+" ₽",self.colors["accent"])
-        self.card(row,"Расходы",money(exp)+" ₽",self.colors["red"])
-        self.card(row,"Баланс",money(inc-exp)+" ₽",self.colors["accent"] if inc>=exp else self.colors["red"])
-        row2=tk.Frame(self.analytics_body,bg=self.colors["bg"]);row2.pack(fill="x",pady=5)
-        self.card(row2,"Доходы · период сравнения",money(pi)+" ₽",self.colors["accent"])
-        self.card(row2,"Расходы · период сравнения",money(pe)+" ₽",self.colors["red"])
-        self.card(row2,"Разница баланса",money((inc-exp)-(pi-pe))+" ₽",self.colors["accent"] if (inc-exp)>=(pi-pe) else self.colors["red"])
-        tk.Label(self.analytics_body,text=f"Основной период: {start} — {end}     Сравнение: {pstart} — {pend}     Категория: {cat}     Тип: {kind}",bg=self.colors["bg"],fg=self.colors["muted"],font=("Segoe UI",8)).pack(anchor="w",pady=8)
-        detail=self.make_tree(self.analytics_body,[("period","Период",230,"w"),("income","Доходы, ₽",170,"e"),("expense","Расходы, ₽",170,"e"),("balance","Баланс, ₽",170,"e")],height=4)
-        detail.insert("","end",values=("Основной",money(inc),money(exp),money(inc-exp)))
-        detail.insert("","end",values=("Сравнение",money(pi),money(pe),money(pi-pe)))
-
-    def settings_page(self):
-        c=self.colors;self.heading("Настройки","Оформление, резервные копии и перенос данных.")
-        box=tk.Frame(self.main,bg=c["panel"],padx=16,pady=16,highlightbackground=c["line"],highlightthickness=1);box.pack(fill="x",pady=6)
-        tk.Label(box,text="Тема оформления",bg=c["panel"],fg=c["text"],font=("Segoe UI",12,"bold")).pack(anchor="w")
-        self.theme_var=tk.StringVar(value=self.theme_name)
-        ttk.Combobox(box,textvariable=self.theme_var,values=list(THEMES),state="readonly",width=28).pack(anchor="w",pady=8)
-        self.btn(box,"Применить тему",self.apply_theme,True).pack(anchor="w")
-        box2=tk.Frame(self.main,bg=c["panel"],padx=16,pady=16,highlightbackground=c["line"],highlightthickness=1);box2.pack(fill="x",pady=10)
-        tk.Label(box2,text="Данные и резервные копии",bg=c["panel"],fg=c["text"],font=("Segoe UI",12,"bold")).pack(anchor="w")
-        tk.Label(box2,text=f"Файл базы данных: {DB_PATH}",bg=c["panel"],fg=c["muted"],font=("Segoe UI",8),wraplength=850,justify="left").pack(anchor="w",pady=7)
-        row=tk.Frame(box2,bg=c["panel"]);row.pack(anchor="w")
-        self.btn(row,"Сохранить резервную копию",self.backup,True).pack(side="left",padx=(0,8))
-        self.btn(row,"Экспорт операций CSV",self.export_csv).pack(side="left")
-        tk.Label(box2,text="Для переноса на другой ПК скопируй папку MyFinance_Data вместе с MyFinance.exe. При обновлении заменяй только EXE — папку с данными не удаляй.",bg=c["panel"],fg=c["muted"],font=("Segoe UI",9),wraplength=900,justify="left").pack(anchor="w",pady=(12,0))
-
-    def apply_theme(self):
-        name=self.theme_var.get()
-        if name not in THEMES:return
-        self.save_setting("theme",name)
-        messagebox.showinfo("Тема сохранена","Тема применится после перезапуска приложения.")
-        self.theme_name=name
-
-    def export_csv(self):
-        path=filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV","*.csv")],initialfile="my_finance_operations.csv")
-        if not path:return
-        with open(path,"w",newline="",encoding="utf-8-sig") as f:
-            w=csv.writer(f,delimiter=";");w.writerow(["Дата","Тип","Категория","Сумма","Комментарий"])
-            w.writerows(self.db.execute("SELECT date,kind,category,amount,note FROM transactions ORDER BY date,id"))
-        messagebox.showinfo("Готово","Операции экспортированы в CSV.")
-
-    def backup(self):
-        path=filedialog.asksaveasfilename(defaultextension=".db",filetypes=[("SQLite","*.db")],initialfile="my_finance_backup.db")
-        if not path:return
-        self.db.commit();shutil.copy2(DB_PATH,path);messagebox.showinfo("Готово","Резервная копия сохранена.")
-
-    def close(self):
-        self.db.commit();self.db.close();self.destroy()
-
-if __name__=="__main__":
-    App().mainloop()
+if __name__=='__main__':
+ app=QApplication(sys.argv); app.setFont(QFont('Segoe UI',10)); w=App(); w.show(); sys.exit(app.exec())
